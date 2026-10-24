@@ -2049,29 +2049,9 @@ static int qcom_cpufreq_hw_osm_setup(struct device *cpu_dev,
 	if (ret)
 		return ret;
 
-	/*
-	 * Start from the lowest corner: zero the desired index before the
-	 * enable, like the vendor boot flow does, so the sequencer never
-	 * latches a stale firmware vote on the way up.
-	 */
-	writel(0, drv_data->base + drv_data->soc_data->reg_perf_state);
-
 	/* We're ready: enable the OSM and give it time to boot (5 uS) */
 	writel(1, drv_data->base + drv_data->soc_data->reg_enable);
 	udelay(OSM_BOOT_TIME_US);
-
-	/*
-	 * Vote the boot corner right away.  The cluster this code may be
-	 * running on must not linger at the 300 MHz auxiliary source until
-	 * cpufreq registers, and the vendor flow also pushes both clusters
-	 * to their boot rate before handing control to the scheduler.
-	 */
-	if (drv_data->lut_entries > 1)
-		msm8998_osm_write_index(drv_data, drv_data->lut_entries - 1);
-
-	val = readl(drv_data->base + drv_data->soc_data->reg_perf_state);
-	dev_info(cpu_dev, "osm%d: enabled, desired index %#x (LUT %u rows)\n",
-		 index, val, drv_data->lut_entries);
 
 	return 0;
 }
