@@ -477,6 +477,15 @@ config VCPU_STALL_DETECTOR
 
 	  If you do not intend to run this kernel as a guest, say N.
 
+config EASEL_MIPI
+	tristate "Easel (Pixel Visual Core) MIPI bridge"
+	depends on PCI
+	help
+	  Both cameras on the Google Pixel 2 / 2 XL route their MIPI CSI
+	  lanes through Easel (Google Pixel Visual Core / Intel Monette
+	  Hill), which must be put in bypass mode before any camera data
+	  can reach the SoC's CSIPHYs.
+
 config TMR_MANAGER
 	tristate "Select TMR Manager"
 	depends on MICROBLAZE && MB_MANAGER

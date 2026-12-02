@@ -23,6 +23,17 @@ enum wdt_reg {
 
 #define QCOM_WDT_ENABLE		BIT(0)
 
+/*
+ * Some bootloaders (Pixel 2 XL) hand over with the watchdog stopped, so a
+ * boot that dies before userspace waits for a human forever. With this set
+ * the core pings the armed watchdog only until watchdog.open_timeout, then
+ * lets it bite: "boot never finished" becomes a reset instead of a brick.
+ */
+static bool arm_on_probe;
+module_param(arm_on_probe, bool, 0444);
+MODULE_PARM_DESC(arm_on_probe,
+	"Arm the watchdog at probe even if the bootloader left it stopped (pair with watchdog.open_timeout)");
+
 static const u32 reg_offset_data_apcs_tmr[] = {
 	[WDT_RST] = 0x38,
 	[WDT_EN] = 0x40,
@@ -69,10 +80,67 @@ static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
 
+	/*
+	 * BRINGUP: unconditional, and deliberately pr_emerg. The whole reason
+	 * this instrument is in doubt is that a watchdog reset on taimen
+	 * produces NOTHING on any channel -- so the first question is whether
+	 * this handler runs at all. If it does, the panic governor's output
+	 * follows; if the reset is silent even now, the bark never arrived and
+	 * the CPUs were already gone.
+	 */
+	pr_emerg("qcom_wdt: BARK -- pretimeout fired on cpu%d\n",
+		 raw_smp_processor_id());
+
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
 }
+
+/*
+ * BRINGUP: prove the bark end to end without waiting for a real hang.
+ *
+ * The bark cannot be provoked from userspace: sysfs exposes timeout and
+ * pretimeout read-only, and systemd holds the chardev open so no second
+ * opener can issue WDIOC_SETPRETIMEOUT. Shortening the bark through
+ * systemd's own RuntimeWatchdogPreSec would apply from early boot and
+ * boot-loop the phone. So do it here, once, on demand:
+ *
+ *   echo 3 > /sys/module/qcom_wdt/parameters/bark_test
+ *
+ * programs a 3 s bark and pets, leaving the bite 30 s out -- ample room for
+ * the panic to reach netconsole before the secure side resets the SoC.
+ */
+static struct qcom_wdt *qcom_wdt_bark_test_wdt;
+
+static int qcom_wdt_bark_test_set(const char *val, const struct kernel_param *kp)
+{
+	struct qcom_wdt *wdt = qcom_wdt_bark_test_wdt;
+	unsigned int secs;
+	int ret;
+
+	if (!wdt)
+		return -ENODEV;
+
+	ret = kstrtouint(val, 0, &secs);
+	if (ret)
+		return ret;
+
+	/* Must stay well inside the bite, or this proves nothing. */
+	if (!secs || secs >= wdt->wdd.timeout)
+		return -EINVAL;
+
+	pr_emerg("qcom_wdt: BARK TEST -- arming a %u s bark (bite at %u s)\n",
+		 secs, wdt->wdd.timeout);
+	writel(secs * wdt->rate, wdt_addr(wdt, WDT_BARK_TIME));
+	writel(1, wdt_addr(wdt, WDT_RST));
+
+	return 0;
+}
+
+static const struct kernel_param_ops qcom_wdt_bark_test_ops = {
+	.set = qcom_wdt_bark_test_set,
+};
+module_param_cb(bark_test, &qcom_wdt_bark_test_ops, NULL, 0200);
 
 static int qcom_wdt_start(struct watchdog_device *wdd)
 {
@@ -345,7 +413,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	 * might use different ones and set running bit
 	 * to inform the WDT subsystem to ping the WDT
 	 */
-	if (qcom_wdt_is_running(&wdt->wdd)) {
+	if (qcom_wdt_is_running(&wdt->wdd) || arm_on_probe) {
 		qcom_wdt_start(&wdt->wdd);
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 	}
@@ -355,6 +423,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, wdt);
+	qcom_wdt_bark_test_wdt = wdt;	/* BRINGUP, see bark_test above */
 	return 0;
 }
 

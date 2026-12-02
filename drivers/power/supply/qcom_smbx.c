@@ -348,6 +348,8 @@
 #define SDP_CURRENT_UA					500000
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
+#define TYPEC_RP_1P5_CURRENT_UA				1500000
+#define TYPEC_RP_3P0_CURRENT_UA				3000000
 #define CURRENT_MAX_UA					DCP_CURRENT_UA
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
@@ -417,6 +419,8 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 };
 
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
@@ -552,9 +556,139 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+static int smb_get_charge_current_max(struct smb_chip *chip, int *val)
+{
+	unsigned int reg;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG, &reg);
+	if (rc < 0)
+		return rc;
+
+	*val = (reg & FAST_CHARGE_CURRENT_SETTING_MASK) * CURRENT_SCALE_FACTOR;
+	return 0;
+}
+
+static int smb_set_charge_current_max(struct smb_chip *chip, int val)
+{
+	int max_ua = 1000000;
+	int rc;
+
+	if (chip->batt_info && chip->batt_info->constant_charge_current_max_ua > 0)
+		max_ua = min_t(int, chip->batt_info->constant_charge_current_max_ua, 3200000);
+
+	if (val < 0 || val > max_ua)
+		return -EINVAL;
+
+	rc = regmap_update_bits(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+				FAST_CHARGE_CURRENT_SETTING_MASK,
+				val / CURRENT_SCALE_FACTOR);
+	if (!rc)
+		power_supply_changed(chip->chg_psy);
+
+	return rc;
+}
+
+static int smb_get_prop_charge_behaviour(struct smb_chip *chip, int *val)
+{
+	unsigned int reg;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &reg);
+	if (rc < 0)
+		return rc;
+
+	if (reg & CHARGING_ENABLE_CMD_BIT)
+		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	else
+		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+
+	return 0;
+}
+
+static int smb_set_prop_charge_behaviour(struct smb_chip *chip, int val)
+{
+	unsigned int cmd;
+	int rc;
+
+	switch (val) {
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+		cmd = CHARGING_ENABLE_CMD_BIT;
+		break;
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		cmd = 0;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+				CHARGING_ENABLE_CMD_BIT, cmd);
+	if (!rc)
+		power_supply_changed(chip->chg_psy);
+
+	return rc;
+}
+
+/*
+ * A Type-C source advertises the current it can supply through the Rp pull-up
+ * on CC, and a sink may draw it without any further negotiation (USB Type-C
+ * spec, "Sink Requirements"). BC1.2 knows nothing about that: a host port
+ * offering 3 A through Rp still enumerates as an SDP and would be held to
+ * 500 mA.
+ *
+ * Only trust the advertisement when the port is actually attached as a sink on
+ * CC and the cable is compliant. The Rp bits keep whatever the last attach left
+ * in them, so reading them while nothing is attached invents an advertisement;
+ * and a non-compliant legacy adapter drives Rp with a resistor that carries no
+ * promise about the supply behind it.
+ *
+ * Returns -ENODEV when there is no advertisement to honour, in which case the
+ * BC1.2 result stands.
+ */
+static int smb_typec_get_current_ua(struct smb_chip *chip, unsigned int *current_ua)
+{
+	unsigned int stat;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_4, &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Failed to read type-c status 4, rc = %d\n", rc);
+		return rc;
+	}
+
+	/* Nothing attached on CC, or we are the source: Rp is not ours to read */
+	if (!(stat & CC_ATTACHED_BIT) || stat & UFP_DFP_MODE_STATUS_BIT)
+		return -ENODEV;
+
+	rc = regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_5, &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Failed to read type-c status 5, rc = %d\n", rc);
+		return rc;
+	}
+
+	if (stat & TYPEC_NONCOMP_LEGACY_CABLE_STATUS_BIT)
+		return -ENODEV;
+
+	rc = regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_1, &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Failed to read type-c status 1, rc = %d\n", rc);
+		return rc;
+	}
+
+	if (stat & UFP_TYPEC_RD3P0_BIT)
+		*current_ua = TYPEC_RP_3P0_CURRENT_UA;
+	else if (stat & UFP_TYPEC_RD1P5_BIT)
+		*current_ua = TYPEC_RP_1P5_CURRENT_UA;
+	else
+		return -ENODEV;
+
+	return 0;
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
-	unsigned int charger_type, current_ua;
+	unsigned int charger_type, current_ua, typec_ua;
 	int usb_online = 0;
 	int count, rc;
 	struct smb_chip *chip;
@@ -600,6 +734,9 @@ static void smb_status_change_work(struct work_struct *work)
 		break;
 	}
 
+	if (!smb_typec_get_current_ua(chip, &typec_ua))
+		current_ua = max(current_ua, typec_ua);
+
 	smb_set_current_limit(chip, current_ua);
 	power_supply_changed(chip->chg_psy);
 }
@@ -607,12 +744,10 @@ static void smb_status_change_work(struct work_struct *work)
 static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 			     int *val)
 {
-	int rc;
-	union power_supply_propval status;
+	int rc, usb_online = 0;
 
-	rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
-				       &status);
-	if (rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING) {
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0 || !usb_online) {
 		*val = 0;
 		return 0;
 	}
@@ -682,6 +817,10 @@ static int smb_get_property(struct power_supply *psy,
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		return smb_apsd_get_charger_type(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return smb_get_prop_charge_behaviour(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		return smb_get_charge_current_max(chip, &val->intval);
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -700,6 +839,10 @@ static int smb_set_property(struct power_supply *psy,
 					  USBIN_SUSPEND_BIT, !val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb_set_current_limit(chip, val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return smb_set_prop_charge_behaviour(chip, val->intval);
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		return smb_set_charge_current_max(chip, val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -712,6 +855,8 @@ static int smb_property_is_writable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		return 1;
 	default:
 		return 0;
@@ -780,6 +925,8 @@ static irqreturn_t smb_handle_wdog_bark(int irq, void *data)
 static const struct power_supply_desc smb_psy_desc = {
 	.name = "pmi8998_charger",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |

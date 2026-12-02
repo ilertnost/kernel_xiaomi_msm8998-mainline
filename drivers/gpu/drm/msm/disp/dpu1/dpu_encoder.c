@@ -2160,6 +2160,17 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 
 	trace_dpu_enc_kickoff(DRMID(drm_enc));
 
+	/*
+	 * Strict DCS/frame interleaving for cmd-mode DSI (see
+	 * msm_dsi_cmd_kickoff_begin()): blocks while a DCS transfer is on the
+	 * wire, and marks a frame pending so the next transfer waits for this
+	 * frame's CMD_MDP_DONE. Must stay ahead of _dpu_encoder_kickoff_phys(),
+	 * which triggers CTL_START under enc_spinlock (atomic). No-op unless
+	 * the dsi host has cmd_frame_serialize set.
+	 */
+	if (dpu_enc->disp_info.intf_type == DRM_MODE_ENCODER_DSI)
+		msm_dsi_cmd_kickoff_begin();
+
 	/* All phys encs are ready to go, trigger the kickoff */
 	_dpu_encoder_kickoff_phys(dpu_enc);
 

@@ -3460,6 +3460,23 @@ DECLARE_PCI_FIXUP_CLASS_EARLY(PCI_VENDOR_ID_TI, 0xb800,
 			      PCI_CLASS_NOT_DEFINED, 8, fixup_ti816x_class);
 
 /*
+ * The Intel "Easel" imaging coprocessor found on Google Pixel 2 leaves its
+ * class code at zero. pbus_size_mem() skips PCI_CLASS_NOT_DEFINED devices,
+ * so no bridge window is ever sized for its BARs, and the later on-demand
+ * pci_assign_resource() from the driver has nowhere to place them.
+ */
+static void fixup_easel_class(struct pci_dev *dev)
+{
+	u32 class = dev->class;
+
+	dev->class = PCI_CLASS_MULTIMEDIA_VIDEO << 8;
+	pci_info(dev, "PCI class overridden (%#08x -> %#08x)\n",
+		 class, dev->class);
+}
+DECLARE_PCI_FIXUP_CLASS_EARLY(PCI_VENDOR_ID_INTEL, 0x3140,
+			      PCI_CLASS_NOT_DEFINED, 8, fixup_easel_class);
+
+/*
  * Some PCIe devices do not work reliably with the claimed maximum
  * payload size supported.
  */

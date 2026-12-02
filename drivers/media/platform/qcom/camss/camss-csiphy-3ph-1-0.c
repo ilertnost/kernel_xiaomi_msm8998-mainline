@@ -991,6 +991,22 @@ static irqreturn_t csiphy_isr(int irq, void *dev)
 }
 
 /*
+ * Sweep the settle count without a rebuild; 0 keeps the computed value.
+ *
+ * Worth having because the computed value is not obviously right and the only
+ * way to judge it is to look at the image. Measured on msm8998 2026-08-20: the
+ * computed 11 (685 MHz rear link, 200 MHz settle timer) leaves 1-2 stray
+ * wrong-coloured pixels per frame, and forcing the vendor's 14 -- the value
+ * stock Android programs -- made it visibly WORSE, not better. So the vendor
+ * numbers do not transfer to this configuration and the computed value stays
+ * the default.
+ */
+static unsigned int settle_override;
+module_param(settle_override, uint, 0644);
+MODULE_PARM_DESC(settle_override,
+		 "CSIPHY: override the computed settle count (0: use the default)");
+
+/*
  * csiphy_settle_cnt_calc - Calculate settle count value
  *
  * Helper function to calculate settle count value. This is
@@ -1158,7 +1174,11 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	u8 val;
 	int i;
 
-	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+	if (settle_override)
+		settle_cnt = settle_override;
+	else
+		settle_cnt = csiphy_settle_cnt_calc(link_freq,
+						    csiphy->timer_clk_rate);
 
 	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
 	for (i = 0; i < c->num_data; i++)

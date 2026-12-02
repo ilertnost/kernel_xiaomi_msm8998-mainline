@@ -881,7 +881,14 @@ enum htt_data_tx_status {
 	HTT_DATA_TX_STATUS_OK            = 0,
 	HTT_DATA_TX_STATUS_DISCARD       = 1,
 	HTT_DATA_TX_STATUS_NO_ACK        = 2,
-	HTT_DATA_TX_STATUS_POSTPONE      = 3 /* HL only */
+	HTT_DATA_TX_STATUS_POSTPONE      = 3, /* HL only */
+
+	/* The firmware dropped the MSDU because it had no space for it. The
+	 * frame is gone for good, unlike POSTPONE the host is not expected to
+	 * download it again. Seen on WCN3990 when the firmware wedges and
+	 * stops accepting transmit frames altogether.
+	 */
+	HTT_DATA_TX_STATUS_DROP          = 5
 };
 
 enum htt_data_tx_flags {
@@ -1929,6 +1936,16 @@ struct ath10k_htt {
 	bool bundle_tx;
 	struct sk_buff_head tx_req_head;
 	struct sk_buff_head tx_complete_head;
+
+	/* MSDUs of an MPDU left incomplete by an in-order indication, waiting
+	 * for the next indication to continue it
+	 */
+	struct {
+		u8 tid;
+		u16 peer_id;
+		bool frag;
+		struct sk_buff_head msdus;
+	} rx_in_ord_split;
 };
 
 struct ath10k_htt_tx_ops {

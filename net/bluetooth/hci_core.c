@@ -904,6 +904,49 @@ static const struct rfkill_ops hci_rfkill_ops = {
 	.set_block = hci_rfkill_set_block,
 };
 
+/* Complete a pending setup or configuration transition by announcing the
+ * controller to mgmt.
+ *
+ * Both exits of hci_power_on() have to do this. A configuration change
+ * (Set Public Address, Set External Config) calls mgmt_index_removed(),
+ * sets HCI_CONFIG *and* HCI_AUTO_OFF, and re-queues the power_on work,
+ * relying on it to add the index back. HCI_AUTO_OFF is also what selects
+ * the already-powered fast path below, so without this the transition is
+ * silently dropped: HCI_CONFIG stays set, mgmt_control() answers Invalid
+ * Index for the rest of the controller's life, and BlueZ never sees it.
+ */
+static void hci_power_on_complete_transition(struct hci_dev *hdev)
+{
+	if (hci_dev_test_and_clear_flag(hdev, HCI_SETUP)) {
+		/* For unconfigured devices, set the HCI_RAW flag so that
+		 * userspace can easily identify them.
+		 */
+		if (hci_dev_test_flag(hdev, HCI_UNCONFIGURED))
+			set_bit(HCI_RAW, &hdev->flags);
+
+		/* For fully configured devices, this will send the Index Added
+		 * event. For unconfigured devices, it will send Unconfigured
+		 * Index Added event.
+		 *
+		 * Devices with HCI_QUIRK_RAW_DEVICE are ignored and no event
+		 * will be send.
+		 */
+		mgmt_index_added(hdev);
+	} else if (hci_dev_test_and_clear_flag(hdev, HCI_CONFIG)) {
+		/* When the controller is now configured, then it is important
+		 * to clear the HCI_RAW flag.
+		 */
+		if (!hci_dev_test_flag(hdev, HCI_UNCONFIGURED))
+			clear_bit(HCI_RAW, &hdev->flags);
+
+		/* Powering on the controller with HCI_CONFIG set only happens
+		 * with the transition from unconfigured to configured. This
+		 * will send the Index Added event.
+		 */
+		mgmt_index_added(hdev);
+	}
+}
+
 static void hci_power_on(struct work_struct *work)
 {
 	struct hci_dev *hdev = container_of(work, struct hci_dev, power_on);
@@ -917,6 +960,7 @@ static void hci_power_on(struct work_struct *work)
 		cancel_delayed_work(&hdev->power_off);
 		err = hci_powered_update_sync(hdev);
 		mgmt_power_on(hdev, err);
+		hci_power_on_complete_transition(hdev);
 		return;
 	}
 
@@ -943,34 +987,7 @@ static void hci_power_on(struct work_struct *work)
 				   HCI_AUTO_OFF_TIMEOUT);
 	}
 
-	if (hci_dev_test_and_clear_flag(hdev, HCI_SETUP)) {
-		/* For unconfigured devices, set the HCI_RAW flag
-		 * so that userspace can easily identify them.
-		 */
-		if (hci_dev_test_flag(hdev, HCI_UNCONFIGURED))
-			set_bit(HCI_RAW, &hdev->flags);
-
-		/* For fully configured devices, this will send
-		 * the Index Added event. For unconfigured devices,
-		 * it will send Unconfigued Index Added event.
-		 *
-		 * Devices with HCI_QUIRK_RAW_DEVICE are ignored
-		 * and no event will be send.
-		 */
-		mgmt_index_added(hdev);
-	} else if (hci_dev_test_and_clear_flag(hdev, HCI_CONFIG)) {
-		/* When the controller is now configured, then it
-		 * is important to clear the HCI_RAW flag.
-		 */
-		if (!hci_dev_test_flag(hdev, HCI_UNCONFIGURED))
-			clear_bit(HCI_RAW, &hdev->flags);
-
-		/* Powering on the controller with HCI_CONFIG set only
-		 * happens with the transition from unconfigured to
-		 * configured. This will send the Index Added event.
-		 */
-		mgmt_index_added(hdev);
-	}
+	hci_power_on_complete_transition(hdev);
 }
 
 static void hci_power_off(struct work_struct *work)

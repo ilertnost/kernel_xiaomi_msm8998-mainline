@@ -46,7 +46,7 @@
 #define SLAVE_PORT_ENABLE		1
 #define SLAVE_PORT_DISABLE		0
 #define WCD934X_SLIM_WATER_MARK_VAL \
-	((SLAVE_PORT_WATER_MARK_12BYTES << SLAVE_PORT_WATER_MARK_SHIFT) | \
+	((SLAVE_PORT_WATER_MARK_6BYTES << SLAVE_PORT_WATER_MARK_SHIFT) | \
 	 (SLAVE_PORT_ENABLE))
 
 #define WCD934X_SLIM_NUM_PORT_REG	3
@@ -519,6 +519,25 @@ static const struct regmap_config wcd934x_ifc_regmap_config = {
 	.num_ranges = ARRAY_SIZE(wcd934x_ifc_ranges),
 };
 
+#define WCD934X_NUM_DECIMATORS		9
+#define WCD934X_TX_PGA_MUTE		0x10
+
+/*
+ * Delay before the TX PGA mute is removed, matching the vendor driver. The
+ * unmute cannot be done inline from POST_PMU: DAPM powers the microphone
+ * widget after this one, so an inline write lands while the decimator still
+ * has no clock and merely unmutes a stalled filter.
+ */
+#define WCD934X_TX_UNMUTE_DELAY_MS	40
+
+struct wcd934x_mute_work {
+	struct wcd934x_codec *wcd;
+	u8 decimator;
+	struct delayed_work dwork;
+};
+
+static void wcd934x_tx_mute_update_callback(struct work_struct *work);
+
 struct wcd934x_codec {
 	struct device *dev;
 	struct clk_hw hw;
@@ -533,6 +552,7 @@ struct wcd934x_codec {
 	struct wcd934x_slim_ch rx_chs[WCD934X_RX_MAX];
 	struct wcd934x_slim_ch tx_chs[WCD934X_TX_MAX];
 	struct wcd_slim_codec_dai_data dai[NUM_CODEC_DAIS];
+	struct wcd934x_mute_work tx_mute_dwork[WCD934X_NUM_DECIMATORS];
 	int rate;
 	u32 version;
 	u32 hph_mode;
@@ -1294,9 +1314,15 @@ static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
 			   WCD934X_EXT_CLK_BUF_EN_MASK,
 			   WCD934X_EXT_CLK_BUF_EN);
+	/*
+	 * The external clock divider halves MCLK before it reaches the audio
+	 * domain, so it must follow the rate the board actually feeds in:
+	 * 9.6 MHz is used as-is, 12.288 MHz is divided by two.
+	 */
 	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
 			   WCD934X_EXT_CLK_DIV_RATIO_MASK,
-			   WCD934X_EXT_CLK_DIV_BY_2);
+			   wcd->rate == WCD934X_MCLK_CLK_9P6MHZ ?
+			   WCD934X_EXT_CLK_DIV_BY_1 : WCD934X_EXT_CLK_DIV_BY_2);
 	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
 			   WCD934X_MCLK_SRC_MASK,
 			   WCD934X_MCLK_SRC_EXT_CLK);
@@ -1685,6 +1711,76 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 	return 0;
 }
 
+/*
+ * Program the slave port the way the bus manager expects it, in the order the
+ * hardware needs: the over/underflow auto-recovery configuration and the
+ * multi-channel grouping payload first, then the watermark and the enable bit
+ * last, because that is the write which opens the port's FIFO.
+ *
+ * This runs from trigger(), immediately before the channel is prepared and
+ * activated. It must not run from hw_params(): the FIFO is 12 bytes, six
+ * samples or 125 us at 48 kHz/16-bit, and there is no active channel to drain
+ * it with until the stream starts - measured on a Pixel 2 XL, some 250 ms
+ * later.
+ */
+static int wcd934x_slim_port_cfg(struct wcd934x_codec *wcd,
+				 struct wcd_slim_codec_dai_data *dai_data,
+				 int direction)
+{
+	struct wcd934x_slim_ch *ch;
+	u16 payload = 0;
+	int ret;
+
+	list_for_each_entry(ch, &dai_data->slim_ch_list, list)
+		payload |= 1 << ch->shift;
+
+	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
+		if (direction == SNDRV_PCM_STREAM_PLAYBACK) {
+			ret = regmap_write(wcd->if_regmap,
+					   WCD934X_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
+					   payload);
+			if (ret < 0)
+				return ret;
+
+			ret = regmap_write(wcd->if_regmap,
+					   WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port),
+					   WCD934X_SLIM_WATER_MARK_VAL);
+			if (ret < 0)
+				return ret;
+
+			continue;
+		}
+
+		ret = regmap_write(wcd->if_regmap,
+				   WCD934X_SLIM_PGD_TX_PORT_OR_UR_CFG(ch->port),
+				   WCD934X_SLIM_TX_UNDERFLOW_RECOVERY_EN |
+				   WCD934X_SLIM_TX_OVERFLOW_RECOVERY_EN);
+		if (ret < 0)
+			return ret;
+
+		ret = regmap_write(wcd->if_regmap,
+				   WCD934X_SLIM_PGD_TX_PORT_MULTI_CHNL_0(ch->port),
+				   payload & 0x00ff);
+		if (ret < 0)
+			return ret;
+
+		/* ports 8,9 */
+		ret = regmap_write(wcd->if_regmap,
+				   WCD934X_SLIM_PGD_TX_PORT_MULTI_CHNL_1(ch->port),
+				   (payload & 0xff00) >> 8);
+		if (ret < 0)
+			return ret;
+
+		ret = regmap_write(wcd->if_regmap,
+				   WCD934X_SLIM_PGD_TX_PORT_CFG(ch->port),
+				   WCD934X_SLIM_WATER_MARK_VAL);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 				      struct wcd_slim_codec_dai_data *dai_data,
 				      int direction)
@@ -1692,17 +1788,14 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 	struct list_head *slim_ch_list = &dai_data->slim_ch_list;
 	struct slim_stream_config *cfg = &dai_data->sconfig;
 	struct wcd934x_slim_ch *ch;
-	u16 payload = 0;
-	int ret, i;
+	int i;
 
 	cfg->ch_count = 0;
 	cfg->direction = direction;
 	cfg->port_mask = 0;
 
-	/* Configure slave interface device */
 	list_for_each_entry(ch, slim_ch_list, list) {
 		cfg->ch_count++;
-		payload |= 1 << ch->shift;
 		cfg->port_mask |= BIT(ch->port);
 	}
 
@@ -1711,57 +1804,12 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 		return -ENOMEM;
 
 	i = 0;
-	list_for_each_entry(ch, slim_ch_list, list) {
+	list_for_each_entry(ch, slim_ch_list, list)
 		cfg->chs[i++] = ch->ch_num;
-		if (direction == SNDRV_PCM_STREAM_PLAYBACK) {
-			/* write to interface device */
-			ret = regmap_write(wcd->if_regmap,
-			   WCD934X_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
-			   payload);
-
-			if (ret < 0)
-				goto err;
-
-			/* configure the slave port for water mark and enable*/
-			ret = regmap_write(wcd->if_regmap,
-					WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port),
-					WCD934X_SLIM_WATER_MARK_VAL);
-			if (ret < 0)
-				goto err;
-		} else {
-			ret = regmap_write(wcd->if_regmap,
-				WCD934X_SLIM_PGD_TX_PORT_MULTI_CHNL_0(ch->port),
-				payload & 0x00FF);
-			if (ret < 0)
-				goto err;
-
-			/* ports 8,9 */
-			ret = regmap_write(wcd->if_regmap,
-				WCD934X_SLIM_PGD_TX_PORT_MULTI_CHNL_1(ch->port),
-				(payload & 0xFF00) >> 8);
-			if (ret < 0)
-				goto err;
-
-			/* configure the slave port for water mark and enable*/
-			ret = regmap_write(wcd->if_regmap,
-					WCD934X_SLIM_PGD_TX_PORT_CFG(ch->port),
-					WCD934X_SLIM_WATER_MARK_VAL);
-
-			if (ret < 0)
-				goto err;
-		}
-	}
 
 	dai_data->sruntime = slim_stream_allocate(wcd->sdev, "WCD934x-SLIM");
 
 	return 0;
-
-err:
-	dev_err(wcd->dev, "Error Setting slim hw params\n");
-	kfree(cfg->chs);
-	cfg->chs = NULL;
-
-	return ret;
 }
 
 static int wcd934x_hw_params(struct snd_pcm_substream *substream,
@@ -1870,6 +1918,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	struct wcd_slim_codec_dai_data *dai_data;
 	struct wcd934x_codec *wcd;
 	struct slim_stream_config *cfg;
+	int ret;
 
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
@@ -1880,6 +1929,12 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		cfg = &dai_data->sconfig;
+		ret = wcd934x_slim_port_cfg(wcd, dai_data, cfg->direction);
+		if (ret < 0) {
+			dev_err(wcd->dev, "Error configuring slave port: %d\n",
+				ret);
+			return ret;
+		}
 		slim_stream_prepare(dai_data->sruntime, cfg);
 		slim_stream_enable(dai_data->sruntime);
 		break;
@@ -2194,16 +2249,108 @@ static int wcd934x_init_dmic(struct snd_soc_component *comp)
 	return 0;
 }
 
+struct wcd934x_reg_mask_val {
+	u16 reg;
+	u8 mask;
+	u8 val;
+};
+
+/*
+ * Reset defaults the part does not come up with. Only three of these were
+ * applied before, leaving the rest of the digital top, the TX paths and the
+ * clock gating at values the analog and SLIMbus front ends do not work with.
+ */
+static const struct wcd934x_reg_mask_val wcd934x_reg_defaults[] = {
+	{ WCD934X_BIAS_VBG_FINE_ADJ, 0xff, 0x75 },
+	{ WCD934X_CODEC_CPR_SVS_CX_VDD, 0xff, 0x7c },	/* value in svs mode */
+	{ WCD934X_CODEC_CPR_SVS2_CX_VDD, 0xff, 0x58 },	/* value in svs2 mode */
+	{ WCD934X_CDC_RX0_RX_PATH_DSMDEM_CTL, 0x01, 0x01 },
+	{ WCD934X_CDC_RX1_RX_PATH_DSMDEM_CTL, 0x01, 0x01 },
+	{ WCD934X_CDC_RX2_RX_PATH_DSMDEM_CTL, 0x01, 0x01 },
+	{ WCD934X_CDC_RX3_RX_PATH_DSMDEM_CTL, 0x01, 0x01 },
+	{ WCD934X_CDC_RX4_RX_PATH_DSMDEM_CTL, 0x01, 0x01 },
+	{ WCD934X_CDC_RX7_RX_PATH_DSMDEM_CTL, 0x01, 0x01 },
+	{ WCD934X_CDC_RX8_RX_PATH_DSMDEM_CTL, 0x01, 0x01 },
+	{ WCD934X_CDC_COMPANDER8_CTL7, 0x1e, 0x18 },
+	{ WCD934X_CDC_COMPANDER7_CTL7, 0x1e, 0x18 },
+	{ WCD934X_CDC_RX0_RX_PATH_SEC0, 0x08, 0x00 },
+	{ WCD934X_CDC_CLSH_DECAY_CTRL, 0x03, 0x00 },
+	{ WCD934X_MICB1_TEST_CTL_2, 0x07, 0x01 },
+	{ WCD934X_CDC_BOOST0_BOOST_CFG1, 0x3f, 0x12 },
+	{ WCD934X_CDC_BOOST0_BOOST_CFG2, 0x1c, 0x08 },
+	{ WCD934X_CDC_BOOST1_BOOST_CFG1, 0x3f, 0x12 },
+	{ WCD934X_CDC_BOOST1_BOOST_CFG2, 0x1c, 0x08 },
+	{ WCD934X_CPE_SS_CPARMAD_BUFRDY_INT_PERIOD, 0x1f, 0x09 },
+	{ WCD934X_CDC_TX0_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX1_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX2_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX3_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX4_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX5_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX6_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX7_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_CDC_TX8_TX_PATH_CFG1, 0x01, 0x00 },
+	{ WCD934X_RX_OCP_CTL, 0x0f, 0x02 },	/* OCP number of attempts is 2 */
+	{ WCD934X_HPH_OCP_CTL, 0xff, 0x3a },	/* OCP current limit */
+	{ WCD934X_HPH_L_TEST, 0x01, 0x01 },
+	{ WCD934X_HPH_R_TEST, 0x01, 0x01 },
+	{ WCD934X_CPE_FLL_CONFIG_CTL_2, 0xff, 0x20 },
+};
+
+static const struct wcd934x_reg_mask_val wcd934x_reg_init[] = {
+	{ WCD934X_CDC_CLSH_K2_MSB, 0x0f, 0x00 },
+	{ WCD934X_CDC_CLSH_K2_LSB, 0xff, 0x60 },
+	{ WCD934X_CPE_SS_DMIC_CFG, 0x80, 0x00 },  /* take DMICs out of reset */
+	{ WCD934X_CDC_BOOST0_BOOST_CTL, 0x70, 0x50 },
+	{ WCD934X_CDC_BOOST1_BOOST_CTL, 0x70, 0x50 },
+	/* set SPKR rate to FS_2P4_3P072 */
+	{ WCD934X_CDC_RX7_RX_PATH_CFG1, 0x08, 0x08 },
+	{ WCD934X_CDC_RX8_RX_PATH_CFG1, 0x08, 0x08 },
+	{ WCD934X_CDC_TOP_TOP_CFG1, 0x02, 0x02 },
+	{ WCD934X_CDC_TOP_TOP_CFG1, 0x01, 0x01 },
+	{ WCD934X_CDC_TX9_SPKR_PROT_PATH_CFG0, 0x01, 0x01 },
+	{ WCD934X_CDC_TX10_SPKR_PROT_PATH_CFG0, 0x01, 0x01 },
+	{ WCD934X_CDC_TX11_SPKR_PROT_PATH_CFG0, 0x01, 0x01 },
+	{ WCD934X_CDC_TX12_SPKR_PROT_PATH_CFG0, 0x01, 0x01 },
+	{ WCD934X_DATA_HUB_SB_TX11_INP_CFG, 0x01, 0x01 },
+	{ WCD934X_CDC_CLK_RST_CTRL_FS_CNT_CONTROL, 0x01, 0x01 },
+	{ WCD934X_CDC_COMPANDER7_CTL3, 0x80, 0x80 },
+	{ WCD934X_CDC_COMPANDER8_CTL3, 0x80, 0x80 },
+	{ WCD934X_CDC_COMPANDER7_CTL7, 0x01, 0x01 },
+	{ WCD934X_CDC_COMPANDER8_CTL7, 0x01, 0x01 },
+	{ WCD934X_CODEC_RPM_CLK_GATE, 0x08, 0x00 },
+	{ WCD934X_TLMM_DMIC3_CLK_PINCFG, 0xff, 0x0a },
+	{ WCD934X_TLMM_DMIC3_DATA_PINCFG, 0xff, 0x0a },
+	{ WCD934X_CPE_SS_SVA_CFG, 0x60, 0x00 },
+	{ WCD934X_CPE_SS_CPAR_CFG, 0x10, 0x10 },
+};
+
+/* Errata workarounds that only apply to the 1.1 revision of the silicon. */
+static const struct wcd934x_reg_mask_val wcd934x_reg_init_1_1[] = {
+	{ WCD934X_CDC_COMPANDER1_CTL7, 0x1e, 0x06 },
+	{ WCD934X_CDC_COMPANDER2_CTL7, 0x1e, 0x06 },
+	{ WCD934X_HPH_NEW_INT_RDAC_HD2_CTL_L, 0xff, 0x84 },
+	{ WCD934X_HPH_NEW_INT_RDAC_HD2_CTL_R, 0xff, 0x84 },
+	{ WCD934X_CDC_RX3_RX_PATH_SEC0, 0xfc, 0xf4 },
+	{ WCD934X_CDC_RX4_RX_PATH_SEC0, 0xfc, 0xf4 },
+};
+
+static void wcd934x_apply_reg_table(struct regmap *rm,
+				    const struct wcd934x_reg_mask_val *tbl,
+				    size_t num)
+{
+	size_t i;
+
+	for (i = 0; i < num; i++)
+		regmap_update_bits(rm, tbl[i].reg, tbl[i].mask, tbl[i].val);
+}
+
 static void wcd934x_hw_init(struct wcd934x_codec *wcd)
 {
-	struct regmap *rm = wcd->regmap;
-
-	/* set SPKR rate to FS_2P4_3P072 */
-	regmap_update_bits(rm, WCD934X_CDC_RX7_RX_PATH_CFG1, 0x08, 0x08);
-	regmap_update_bits(rm, WCD934X_CDC_RX8_RX_PATH_CFG1, 0x08, 0x08);
-
-	/* Take DMICs out of reset */
-	regmap_update_bits(rm, WCD934X_CPE_SS_DMIC_CFG, 0x80, 0x00);
+	wcd934x_apply_reg_table(wcd->regmap, wcd934x_reg_defaults,
+				ARRAY_SIZE(wcd934x_reg_defaults));
+	wcd934x_apply_reg_table(wcd->regmap, wcd934x_reg_init,
+				ARRAY_SIZE(wcd934x_reg_init));
 }
 
 static int wcd934x_comp_init(struct snd_soc_component *component)
@@ -2213,6 +2360,12 @@ static int wcd934x_comp_init(struct snd_soc_component *component)
 	wcd934x_hw_init(wcd);
 	wcd934x_enable_efuse_sensing(wcd);
 	wcd934x_get_version(wcd);
+
+	/* The 1.1 errata table can only be applied once the version is known. */
+	if (wcd->version == WCD_VERSION_WCD9340_1_1 ||
+	    wcd->version == WCD_VERSION_WCD9341_1_1)
+		wcd934x_apply_reg_table(wcd->regmap, wcd934x_reg_init_1_1,
+					ARRAY_SIZE(wcd934x_reg_init_1_1));
 
 	return 0;
 }
@@ -3005,6 +3158,13 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 
 	for (i = 0; i < NUM_CODEC_DAIS; i++)
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
+
+	for (i = 0; i < WCD934X_NUM_DECIMATORS; i++) {
+		wcd->tx_mute_dwork[i].wcd = wcd;
+		wcd->tx_mute_dwork[i].decimator = i;
+		INIT_DELAYED_WORK(&wcd->tx_mute_dwork[i].dwork,
+				  wcd934x_tx_mute_update_callback);
+	}
 
 
 	ret = wcd934x_init_dmic(component);
@@ -4913,10 +5073,25 @@ static u16 wcd934x_codec_get_amic_pwlvl_reg(struct snd_soc_component *comp,
 	return pwr_level_reg;
 }
 
+static void wcd934x_tx_mute_update_callback(struct work_struct *work)
+{
+	struct delayed_work *dw = to_delayed_work(work);
+	struct wcd934x_mute_work *mute_work =
+		container_of(dw, struct wcd934x_mute_work, dwork);
+	struct snd_soc_component *comp = mute_work->wcd->component;
+	u16 tx_vol_ctl_reg;
+
+	tx_vol_ctl_reg = WCD934X_CDC_TX0_TX_PATH_CTL +
+			 16 * mute_work->decimator;
+	snd_soc_component_update_bits(comp, tx_vol_ctl_reg,
+				      WCD934X_TX_PGA_MUTE, 0);
+}
+
 static int wcd934x_codec_enable_dec(struct snd_soc_dapm_widget *w,
 				    struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
 	unsigned int decimator;
 	char *dec_adc_mux_name = NULL;
 	char *widget_name;
@@ -5009,12 +5184,20 @@ static int wcd934x_codec_enable_dec(struct snd_soc_dapm_widget *w,
 				      WCD934X_HPH_CUTOFF_FREQ_CHANGE_REQ_MASK,
 				      0);
 		}
+		schedule_delayed_work(&wcd->tx_mute_dwork[decimator].dwork,
+				      msecs_to_jiffies(WCD934X_TX_UNMUTE_DELAY_MS));
+
 		/* apply gain after decimator is enabled */
 		snd_soc_component_write(comp, tx_gain_ctl_reg,
 					snd_soc_component_read(comp,
 							 tx_gain_ctl_reg));
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		snd_soc_component_update_bits(comp, tx_vol_ctl_reg,
+					      WCD934X_TX_PGA_MUTE,
+					      WCD934X_TX_PGA_MUTE);
+		cancel_delayed_work_sync(&wcd->tx_mute_dwork[decimator].dwork);
+
 		hpf_coff_freq = (snd_soc_component_read(comp, dec_cfg_reg) &
 				 TX_HPF_CUT_OFF_FREQ_MASK) >> 5;
 
@@ -5037,7 +5220,7 @@ static int wcd934x_codec_enable_dec(struct snd_soc_dapm_widget *w,
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		snd_soc_component_update_bits(comp, tx_vol_ctl_reg,
-					      0x10, 0x00);
+					      WCD934X_TX_PGA_MUTE, 0);
 		snd_soc_component_update_bits(comp, dec_cfg_reg,
 					      WCD934X_DEC_PWR_LVL_MASK,
 					      WCD934X_DEC_PWR_LVL_DF);
@@ -5857,6 +6040,10 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	mutex_init(&wcd->micb_lock);
 	wcd->common.dev = dev->parent;
 	wcd->common.max_bias = 4;
+
+	ret = wcd_dt_parse_micbias_info(&wcd->common);
+	if (ret)
+		return ret;
 
 	ret = wcd934x_codec_parse_data(wcd);
 	if (ret)

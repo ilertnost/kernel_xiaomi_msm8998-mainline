@@ -26,6 +26,7 @@
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/pci-pwrctrl.h>
+#include <linux/pcie-qcom.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/platform_device.h>
@@ -45,6 +46,7 @@
 /* PARF registers */
 #define PARF_SYS_CTRL				0x00
 #define PARF_PM_CTRL				0x20
+#define PARF_PM_STTS				0x24
 #define PARF_PCS_DEEMPH				0x34
 #define PARF_PCS_SWING				0x38
 #define PARF_PHY_CTRL				0x40
@@ -120,6 +122,9 @@
 
 /* PARF_PM_CTRL register fields */
 #define REQ_NOT_ENTR_L1				BIT(5)
+
+/* PARF_PM_STTS register fields */
+#define PM_ENTER_L23				BIT(5)
 
 /* PARF_PCS_DEEMPH register fields */
 #define PCS_DEEMPH_TX_DEEMPH_GEN1(x)		FIELD_PREP(GENMASK(21, 16), x)
@@ -375,6 +380,85 @@ static int qcom_pcie_start_link(struct dw_pcie *pci)
 
 	return 0;
 }
+
+/*
+ * Root-port-addressed link sleep/wake, for the one driver that owns its
+ * endpoint's power across system sleep (easel-mipi: the Easel coprocessor
+ * on the Pixel 2 loses power across s2idle no matter what the AP does, so
+ * its driver powers it down deliberately before the sleep and revives it
+ * after).  The PERST# GPIO and the L2-entry handshake both live in this
+ * driver, so they are exposed from here.  Task context only (bounded
+ * sleeps inside); the caller must have quiesced and removed the endpoint.
+ *
+ * This is the vendor's msm_pcie_pm_control() shape, minus clocks and
+ * supplies -- on such boards the controller must stay fully powered
+ * across sleep (see the endpoint-powered-off-in-suspend handling in
+ * qcom_pcie_suspend_noirq(): every partial power-down of this RC wedges
+ * the msm8998 interconnect; measured, not argued).
+ *
+ * The link is taken down *before* the sleep, while both ends still agree
+ * about its state: PME_Turn_Off broadcast, bounded poll for the
+ * PM_Enter_L23 ack, then PERST# held asserted through the sleep and the
+ * partner's power-down (vendor order: msm_pcie_pm_suspend() ->
+ * msm_pcie_disable()).  Asserting PERST# *after* the sleep, against a
+ * link that died underneath a controller still believing it up, is the
+ * measured-regressing alternative.
+ */
+int qcom_pcie_rp_sleep(struct pci_dev *rp, bool l23)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(rp->bus);
+	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
+	struct dw_pcie *pci = pcie->pci;
+	u32 val;
+	int ret;
+
+	/*
+	 * @l23 = false skips the handshake: an unacked PME_Turn_Off was
+	 * once implicated in a fabric wedge on this SoC (measured against
+	 * a *dead* partner; with a live one the ack is expected -- but
+	 * Easel runs no firmware here, so whether its Synopsys endpoint
+	 * controller acks autonomously is unverified.  Hence the knob.)
+	 */
+	if (l23 && pci->elbi_base) {
+		writel(readl(pci->elbi_base + ELBI_SYS_CTRL) |
+		       ELBI_SYS_CTRL_PME_TURNOFF_MSG,
+		       pci->elbi_base + ELBI_SYS_CTRL);
+
+		/* vendor poll: 10 ms interval, 100 ms ceiling */
+		ret = readl_poll_timeout(pcie->parf + PARF_PM_STTS, val,
+					 val & PM_ENTER_L23, 10000, 100000);
+		dev_info(pci->dev, "PME_Turn_Off: L23 %s (PM_STTS %#x)\n",
+			 ret ? "NOT entered" : "entered",
+			 readl(pcie->parf + PARF_PM_STTS));
+	}
+
+	qcom_pcie_perst_assert(pcie);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_rp_sleep);
+
+/*
+ * Power side is the caller's: the partner's rails must be up and its PLLs
+ * given their settling time before this is called.  The deassert helper
+ * holds PERST# low a full T_PVPERL (100 ms) first; the LTSSM enable is a
+ * rewrite of the same bit boot-time start_link set (idempotent), present
+ * in case a link-down cleared it.
+ */
+int qcom_pcie_rp_wake(struct pci_dev *rp)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(rp->bus);
+	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
+	struct dw_pcie *pci = pcie->pci;
+
+	qcom_pcie_perst_deassert(pcie);
+
+	if (pcie->cfg->ops->ltssm_enable)
+		pcie->cfg->ops->ltssm_enable(pcie);
+
+	return dw_pcie_wait_for_link(pci);
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_rp_wake);
 
 static void qcom_pcie_clear_aspm_l0s(struct dw_pcie *pci)
 {

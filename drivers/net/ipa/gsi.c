@@ -866,6 +866,8 @@ static void gsi_channel_program(struct gsi_channel *channel, bool doorbell)
 	/* Command channel gets low weighted round-robin priority */
 	if (channel->command)
 		wrr_weight = reg_field_max(reg, WRR_WEIGHT);
+	else
+		wrr_weight = 1;		/* never 0: 0 starves the channel */
 	val = reg_encode(reg, WRR_WEIGHT, wrr_weight);
 
 	/* Max prefetch is 1 segment (do not set MAX_PREFETCH_FMASK) */
@@ -921,13 +923,35 @@ static void gsi_channel_program(struct gsi_channel *channel, bool doorbell)
 	/* All done! */
 }
 
+/* GSI channel stop and start are skipped at suspend and resume prior to IPA
+ * v4.0, because GSI does not implement suspend/resume before then.  On IPA
+ * v3.1 that leaves the channels running while system suspend gates the IPA
+ * core clock, so the hardware keeps issuing bus transactions after its clock
+ * is gone and the interconnect stalls, taking down the SoC.
+ *
+ * Set this parameter to make IPA versions below v4.0 take the real
+ * CH_STOP/CH_START path instead.  It defaults to off, which is the stock
+ * behaviour, so that both arms can be compared without reflashing.
+ *
+ * It is read-only after load on purpose.  A channel is stopped by one callback
+ * and started again by its pair, so changing this between the two leaves them
+ * mismatched: flipping it on while the device is runtime suspended makes the
+ * next resume issue CH_START against a channel that was never stopped, which
+ * fails with -EINVAL and "bad state 2 before start".  Select it with
+ * ipa.stop_on_suspend=1 or at modprobe time, where it cannot straddle a pair.
+ */
+static bool stop_on_suspend;
+module_param(stop_on_suspend, bool, 0444);
+MODULE_PARM_DESC(stop_on_suspend,
+		 "Stop and start GSI channels across suspend on IPA below v4.0 (default off)");
+
 static int __gsi_channel_start(struct gsi_channel *channel, bool resume)
 {
 	struct gsi *gsi = channel->gsi;
 	int ret;
 
 	/* Prior to IPA v4.0 suspend/resume is not implemented by GSI */
-	if (resume && gsi->version < IPA_VERSION_4_0)
+	if (resume && gsi->version < IPA_VERSION_4_0 && !stop_on_suspend)
 		return 0;
 
 	mutex_lock(&gsi->mutex);
@@ -982,7 +1006,7 @@ static int __gsi_channel_stop(struct gsi_channel *channel, bool suspend)
 	gsi_channel_trans_quiesce(channel);
 
 	/* Prior to IPA v4.0 suspend/resume is not implemented by GSI */
-	if (suspend && gsi->version < IPA_VERSION_4_0)
+	if (suspend && gsi->version < IPA_VERSION_4_0 && !stop_on_suspend)
 		return 0;
 
 	mutex_lock(&gsi->mutex);

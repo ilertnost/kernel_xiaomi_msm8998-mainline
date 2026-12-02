@@ -152,6 +152,7 @@ config POWER_RESET_MACSMC
 config POWER_RESET_MSM
 	bool "Qualcomm MSM power-off driver"
 	depends on ARCH_QCOM
+	depends on QCOM_SCM
 	help
 	  Power off and restart support for Qualcomm boards.
 

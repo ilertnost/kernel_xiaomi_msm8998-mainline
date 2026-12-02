@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -99,6 +100,20 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 		DSI_CLK_CTRL_BYTECLK_ON | DSI_CLK_CTRL_ESCCLK_ON | \
 		DSI_CLK_CTRL_FORCE_ON_DYN_AHBM_HCLK)
 
+/*
+ * A/B switches for the cmd-mode DCS-vs-frame corruption investigation
+ * (2026-07-27, sw43402). cmd_burst mirrors what stock actually ships
+ * (hardware interleaving, no software wait); cmd_frame_serialize is the
+ * downstream non-burst fallback semantics (strict frame/command
+ * interleaving via cmd_mutex + CMD_MDP_DONE). cmd_burst applies at the
+ * next panel power-on (power-button cycle); cmd_frame_serialize applies
+ * immediately.
+ */
+static bool cmd_burst;
+module_param(cmd_burst, bool, 0644);
+static bool cmd_frame_serialize = true;
+module_param(cmd_frame_serialize, bool, 0644);
+
 struct msm_dsi_host {
 	struct mipi_dsi_host base;
 
@@ -145,6 +160,23 @@ struct msm_dsi_host {
 	struct mutex dev_mutex;
 	struct mutex cmd_mutex;
 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
+
+	/*
+	 * Command-mode frame/DCS interleaving. frame_pending is set by the DPU
+	 * (msm_dsi_cmd_kickoff_begin(), under cmd_mutex) before it writes
+	 * CTL_START, and cleared by the CMD_MDP_DONE interrupt when the frame
+	 * has fully left the controller. dsi_host_transfer() waits on it before
+	 * touching the wire, so a DCS packet can only go out in a true
+	 * inter-frame gap -- and because the DPU takes cmd_mutex to set it, a
+	 * new frame can never be kicked off while a transfer is in flight.
+	 * This is the interlock downstream implements with mdp_busy in
+	 * mdss_dsi_cmdlist_commit(); the one-way STATUS0 poll alone was
+	 * measured insufficient (writes placed at STATUS0==0 still corrupted
+	 * the panel, dsi-mdpwait 2026-07-27).
+	 */
+	wait_queue_head_t frame_wait;
+	bool frame_pending;
+	u32 mdp_done_cnt;
 
 	u32 err_work_state;
 	struct work_struct err_work;
@@ -1125,6 +1157,31 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL,
 			DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(hdisplay) |
 			DSI_CMD_MDP_STREAM0_TOTAL_V_TOTAL(mode->vdisplay));
+
+		/*
+		 * Command-mode burst. Downstream (mdss_dsi_set_burst_mode(),
+		 * msm-4.4 android-msm-wahoo-4.4-android10) sets 0x1b8 bit 16
+		 * for every DSI >= HW rev 1.03 whenever the panel declares
+		 * qcom,mdss-dsi-traffic-mode = "burst_mode" -- and with it set,
+		 * mdss_dsi_cmdlist_commit() sends non-MDP DCS commands (the
+		 * brightness path included) WITHOUT waiting for mdp_busy.
+		 * Stock therefore relies on this hardware feature, not on
+		 * software serialization, to interleave a command DMA with an
+		 * ongoing frame safely.
+		 *
+		 * Raw offset because this tree's dsi.xml.h predates the bit:
+		 * it labels 0x1b8 CMD_MODE_MDP_STREAM2_CTRL, while the actual
+		 * QC driver for this silicon read-modify-writes bit 16 of
+		 * 0x1b8 as the burst enable.
+		 */
+		if (cmd_burst) {
+			u32 data = dsi_read(msm_host, 0x1b8);
+
+			data |= BIT(16);
+			dsi_write(msm_host, 0x1b8, data);
+			pr_info("dsi: cmd-mode burst enabled (0x1b8=%08x)\n",
+				data);
+		}
 	}
 }
 
@@ -1158,6 +1215,14 @@ static void dsi_sw_reset(struct msm_dsi_host *msm_host)
 	}
 }
 
+/*
+ * The command-mode host the DPU must interleave frames against. Single
+ * pointer rather than per-encoder plumbing: this fork drives exactly one
+ * cmd-mode DSI panel, and the DPU-side hook (msm_dsi_cmd_kickoff_begin())
+ * simply no-ops while it is NULL.
+ */
+static struct msm_dsi_host *cmd_sync_host;
+
 static void dsi_op_mode_config(struct msm_dsi_host *msm_host,
 					bool video_mode, bool enable)
 {
@@ -1170,17 +1235,50 @@ static void dsi_op_mode_config(struct msm_dsi_host *msm_host,
 				DSI_CTRL_CMD_MODE_EN);
 		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_MDP_DONE |
 					DSI_IRQ_MASK_VIDEO_DONE, 0);
+		if (cmd_sync_host == msm_host)
+			WRITE_ONCE(cmd_sync_host, NULL);
+		/*
+		 * A CMD_MDP_DONE that raced the disable would leave
+		 * frame_pending stuck and cost every init command a full
+		 * timeout on the next enable.
+		 */
+		WRITE_ONCE(msm_host->frame_pending, false);
+		wake_up(&msm_host->frame_wait);
 	} else {
 		if (video_mode) {
 			dsi_ctrl |= DSI_CTRL_VID_MODE_EN;
 		} else {		/* command mode */
 			dsi_ctrl |= DSI_CTRL_CMD_MODE_EN;
 			dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_MDP_DONE, 1);
+			WRITE_ONCE(msm_host->frame_pending, false);
+			WRITE_ONCE(cmd_sync_host, msm_host);
 		}
 		dsi_ctrl |= DSI_CTRL_ENABLE;
 	}
 
 	dsi_write(msm_host, REG_DSI_CTRL, dsi_ctrl);
+}
+
+/*
+ * Called by dpu_encoder_kickoff() before it triggers CTL_START for a
+ * cmd-mode DSI encoder. Taking cmd_mutex blocks until any in-flight DCS
+ * transfer (including a multi-DMA read) has fully finished, so a frame can
+ * never start on top of one; setting frame_pending then holds the next DCS
+ * transfer off until this frame's CMD_MDP_DONE.
+ *
+ * Process context only -- dpu_encoder_kickoff() runs in the commit worker,
+ * before enc_spinlock is taken.
+ */
+void msm_dsi_cmd_kickoff_begin(void)
+{
+	struct msm_dsi_host *msm_host = READ_ONCE(cmd_sync_host);
+
+	if (!msm_host || !cmd_frame_serialize)
+		return;
+
+	mutex_lock(&msm_host->cmd_mutex);
+	WRITE_ONCE(msm_host->frame_pending, true);
+	mutex_unlock(&msm_host->cmd_mutex);
 }
 
 static void dsi_set_tx_power_mode(int mode, struct msm_dsi_host *msm_host)
@@ -1237,6 +1335,59 @@ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
 		/* delay 4 ms to skip BLLP */
 		usleep_range(2000, 4000);
 	}
+}
+
+/*
+ * The command-mode counterpart of dsi_wait4video_eng_busy().
+ *
+ * In command mode the display driver pushes frames through the same command
+ * engine this DMA is about to use, as DCS long writes, and nothing otherwise
+ * stops the two overlapping. Downstream does the wait explicitly:
+ * mdss_dsi_cmdlist_commit() calls mdss_dsi_cmd_mdp_busy() under "make sure
+ * dsi_cmd_mdp is idle" for DSI_CMD_MODE, and dsi_host.c has carried a TODO to
+ * do the same ever since.
+ *
+ * Without it, a DCS command issued while frames are in flight lands inside a
+ * compressed payload. On a DSC panel that does not merely glitch the image, it
+ * desynchronises the decoder: the screen fills with noise banded at slice
+ * boundaries and only a full panel re-init clears it.
+ *
+ * Note on measuring this: sampling DSI_STATUS0 while the screen is STATIC is
+ * meaningless. A command-mode panel sends no frames when nothing changes, so
+ * the busy bits read 0 and this looks like a no-op. It has to be sampled with
+ * something actually composing -- an earlier round concluded the bit "never
+ * sets" purely because every sample was taken on an idle screen.
+ */
+static void dsi_wait4cmd_mdp_idle(struct msm_dsi_host *msm_host)
+{
+	u32 entry, status;
+	ktime_t t0;
+	s64 waited;
+	int ret;
+
+	if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
+		return;
+
+	if (!msm_host->power_on || !msm_host->enabled)
+		return;
+
+	entry = dsi_read(msm_host, REG_DSI_STATUS0);
+	t0 = ktime_get();
+
+	ret = readl_poll_timeout(msm_host->ctrl_base + REG_DSI_STATUS0, status,
+				 !(status & (DSI_STATUS0_CMD_MODE_MDP_BUSY |
+					     DSI_STATUS0_CMD_MODE_DMA_BUSY)),
+				 10, 50000);
+
+	waited = ktime_us_delta(ktime_get(), t0);
+
+	/*
+	 * Only log when the wait actually did something, so this says whether
+	 * the interlock is real rather than drowning in idle-path noise.
+	 */
+	if (ret || waited > 50)
+		pr_debug("dsi-mdpwait: entry=%08x exit=%08x waited=%lldus ret=%d\n",
+			 entry, status, waited, ret);
 }
 
 int dsi_tx_buf_alloc_6g(struct msm_dsi_host *msm_host, int size)
@@ -1457,19 +1608,53 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	reinit_completion(&msm_host->dma_comp);
 
 	dsi_wait4video_eng_busy(msm_host);
+	dsi_wait4cmd_mdp_idle(msm_host);
 
 	triggered = msm_dsi_manager_cmd_xfer_trigger(
 						msm_host->id, dma_base, len);
 	if (triggered) {
+		ktime_t t0 = ktime_get();
+		s64 dma_us;
+
 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
 					msecs_to_jiffies(200));
 		DBG("ret=%d", ret);
+
+		/*
+		 * A short LP write completes in well under a millisecond.
+		 * Longer means the controller held the DMA off -- i.e. the
+		 * hardware deferred it around an in-flight frame, which is
+		 * the behavior burst mode (0x1b8[16]) is supposed to make
+		 * safe. Worth knowing either way.
+		 */
+		dma_us = ktime_us_delta(ktime_get(), t0);
+		if (dma_us > 2000)
+			pr_debug("dsi-dmaslow: cmd DMA took %lldus\n", dma_us);
+
 		if (ret == 0)
 			ret = -ETIMEDOUT;
 		else
 			ret = len;
 	} else {
 		ret = len;
+	}
+
+	/*
+	 * TOCTOU detector for dsi_wait4cmd_mdp_idle(): that wait releases at
+	 * frame-done, but nothing stops the DPU kicking off the NEXT frame
+	 * while this DMA is still on the wire. A frame transfer lasts
+	 * milliseconds and this DMA microseconds, so if one started during the
+	 * DMA, MDP_BUSY is still set right here. Correlate these lines with
+	 * the corruption events: if corruption happens on drags where this
+	 * never fired, the collision theory is dead and the write itself is
+	 * the trigger.
+	 */
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		u32 status = dsi_read(msm_host, REG_DSI_STATUS0);
+
+		if (status & DSI_STATUS0_CMD_MODE_MDP_BUSY)
+			pr_warn("dsi-collide: frame started during cmd DMA, status=%08x ret=%d\n",
+				status, ret);
 	}
 
 	return ret;
@@ -1708,6 +1893,12 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 	if (isr & DSI_IRQ_CMD_DMA_DONE)
 		complete(&msm_host->dma_comp);
 
+	if (isr & DSI_IRQ_CMD_MDP_DONE) {
+		msm_host->mdp_done_cnt++;
+		WRITE_ONCE(msm_host->frame_pending, false);
+		wake_up(&msm_host->frame_wait);
+	}
+
 	return IRQ_HANDLED;
 }
 
@@ -1783,6 +1974,22 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 		return -EINVAL;
 
 	mutex_lock(&msm_host->cmd_mutex);
+
+	/*
+	 * Strict interleaving (downstream's non-burst semantics): hold this
+	 * transfer until the frame the DPU has kicked off is fully out of the
+	 * controller (CMD_MDP_DONE). The reverse direction is covered by
+	 * msm_dsi_cmd_kickoff_begin() taking cmd_mutex, which we now hold.
+	 */
+	if (cmd_frame_serialize && READ_ONCE(cmd_sync_host) == msm_host) {
+		long rc = wait_event_timeout(msm_host->frame_wait,
+					!READ_ONCE(msm_host->frame_pending),
+					msecs_to_jiffies(100));
+		if (!rc)
+			pr_warn("dsi-framewait: frame_pending stuck (mdp_done irqs=%u)\n",
+				msm_host->mdp_done_cnt);
+	}
+
 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
 	mutex_unlock(&msm_host->cmd_mutex);
 
@@ -2085,6 +2292,7 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
 	mutex_init(&msm_host->dev_mutex);
 	mutex_init(&msm_host->cmd_mutex);
 	spin_lock_init(&msm_host->intr_lock);
+	init_waitqueue_head(&msm_host->frame_wait);
 
 	/* setup workqueue */
 	msm_host->workqueue = alloc_ordered_workqueue("dsi_drm_work", 0);

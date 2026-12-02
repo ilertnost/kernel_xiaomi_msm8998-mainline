@@ -370,6 +370,19 @@ config TOUCHSCREEN_EXC3000
 	  To compile this driver as a module, choose M here: the
 	  module will be called exc3000.
 
+config TOUCHSCREEN_FTM4
+	tristate "STMicroelectronics FingerTip M4 touchscreen"
+	depends on I2C
+	help
+	  Say Y here if you want support for the STMicroelectronics
+	  FingerTip M4 (FTM4) touchscreen controller, found for example
+	  in the Google Pixel 2 XL.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ftm4.
+
 config TOUCHSCREEN_FUJITSU
 	tristate "Fujitsu serial touchscreen"
 	select SERIO

@@ -2211,6 +2211,14 @@ config SND_SOC_TAS2552
 	tristate "Texas Instruments TAS2552 Mono Audio amplifier"
 	depends on I2C
 
+config SND_SOC_TAS2557
+	tristate "Texas Instruments TAS2557 smart amplifier"
+	depends on I2C
+	help
+	  Enable support for the Texas Instruments TAS2557 mono/dual-mono
+	  smart amplifier. The part needs a firmware image: its PLL setup and
+	  DSP program exist only there, so it stays mute without one.
+
 config SND_SOC_TAS2562
 	tristate "Texas Instruments TAS2562 Mono Audio amplifier"
 	depends on I2C
@@ -2324,6 +2332,16 @@ config SND_SOC_TDA7419
 config SND_SOC_TFA9879
 	tristate "NXP Semiconductors TFA9879 amplifier"
 	depends on I2C
+
+config SND_SOC_TFA9888
+	tristate "NXP/Goodix TFA9888 (TFA2) dual speaker/receiver amplifier"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Enable support for NXP (now Goodix) TFA9888 (TFA2 family) stereo
+	  speaker and receiver amplifier in direct TDM/I2S bypass mode
+	  (e.g. Xiaomi Mi 6). Exposes Speaker/Earpiece channel enables,
+	  Receiver mode, DCDC boost, and amplifier gain controls.
 
 config SND_SOC_TFA989X
 	tristate "NXP/Goodix TFA989X (TFA1) amplifiers"

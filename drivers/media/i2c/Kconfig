@@ -157,6 +157,19 @@ config VIDEO_IMX111
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx111.
+config VIDEO_IMX179
+	tristate "Sony IMX179 sensor support"
+	depends on I2C && VIDEO_DEV
+	depends on MEDIA_CAMERA_SUPPORT
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX179 camera, found as the front-facing camera on the
+	  Google Pixel 2 XL (taimen).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx179.
 
 config VIDEO_IMX208
 	tristate "Sony IMX208 sensor support"
@@ -277,6 +290,20 @@ config VIDEO_IMX355
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx355.
+
+config VIDEO_IMX362
+	tristate "Sony IMX362 sensor support"
+	depends on I2C && VIDEO_DEV
+	depends on MEDIA_CAMERA_SUPPORT
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX362 camera, found as the rear-facing camera on the
+	  Google Pixel 2 XL (taimen).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx362.
 
 config VIDEO_IMX412
 	tristate "Sony IMX412 sensor support"
@@ -968,6 +995,18 @@ config VIDEO_AK7375
 	  AK7375 is a 12 bit DAC with 120mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
+
+config VIDEO_LC898214XD
+	tristate "LC898214XD lens voice coil support"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_ASYNC
+	help
+	  ON Semiconductor LC898214XD closed-loop VCM controller, used for
+	  autofocus on the Google Pixel 2 XL (taimen) rear camera. The part
+	  self-calibrates from internal EEPROM; the driver exposes
+	  V4L2_CID_FOCUS_ABSOLUTE.
 
 config VIDEO_DW9714
 	tristate "DW9714 lens voice coil support"

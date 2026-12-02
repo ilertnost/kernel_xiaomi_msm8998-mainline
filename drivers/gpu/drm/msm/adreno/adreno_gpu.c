@@ -217,8 +217,34 @@ adreno_iommu_create_vm(struct msm_gpu *gpu,
 	start = max_t(u64, SZ_16M, geometry->aperture_start);
 	size = geometry->aperture_end - start + 1;
 
-	vm = msm_gem_vm_create(gpu->dev, mmu, "gpu", start & GENMASK_ULL(48, 0),
-			       size, true);
+	/*
+	 * Use the aperture base as it is, and clamp the size instead of masking
+	 * the base into GENMASK_ULL(48, 0).
+	 *
+	 * That mask is 49 bits, so it keeps bit 48. Measured on msm8998, whose
+	 * GPU SMMU reports a TTBR1 aperture of
+	 * 0xffff000000000000-0xffffffffffffffff, it produced a base of exactly
+	 * 2^48 -- an address in neither half of the split address space, since
+	 * the hardware translates 48-bit VAs (TTBR0 0..2^48-1, TTBR1
+	 * 0xffff000000000000 and up). The GPU then truncated those VAs to 48
+	 * bits, so a global buffer at 2^48 + X was accessed as X, looked up in
+	 * TTBR0 where nothing maps it, and faulted on a write.
+	 *
+	 * The reason the base was masked at all is that this aperture ends at
+	 * U64_MAX: start + size is 2^64, which wraps to 0 and leaves drm_mm with
+	 * a broken range, so every allocation fails and msm_gpu_init() dies with
+	 * "could not allocate memptrs: -28". Clamping the size keeps the range
+	 * representable while leaving the base in the half the hardware expects.
+	 */
+	if (start + size < start)
+		size = U64_MAX - start;
+
+	DRM_DEV_INFO(&pdev->dev,
+		     "gpu aspace: aperture %#llx-%#llx, base %#llx, size %#llx\n",
+		     geometry->aperture_start, geometry->aperture_end,
+		     start, size);
+
+	vm = msm_gem_vm_create(gpu->dev, mmu, "gpu", start, size, true);
 
 	if (IS_ERR(vm) && !IS_ERR(mmu))
 		mmu->funcs->destroy(mmu);
@@ -1112,6 +1138,28 @@ static int adreno_get_pwrlevels(struct device *dev,
 	int ret;
 
 	gpu->fast_rate = 0;
+
+	/*
+	 * GMU-less GPUs whose core rail is a plain regulator (a540 on
+	 * msm8998: vdd_gfx = pm8005 s1) need the OPP framework to scale
+	 * voltage with frequency -- there is no firmware to do it.
+	 * dev_pm_opp_set_rate() (msm_gpu.c enable_clk()/disable_clk() and
+	 * msm_gpu_devfreq.c msm_devfreq_target() already call it, not a raw
+	 * clk_set_rate()) only sequences volt-then-clk if a regulator is
+	 * attached to the OPP table. The clk side of that attachment is
+	 * already done by devm_pm_opp_set_clkname() in adreno_gpu_init();
+	 * this adds the regulator side when the GPU node wires one up. Must
+	 * run before devm_pm_opp_of_add_table() below -- dev_pm_opp_set_config()
+	 * WARN_Ons if the OPP table already has entries.
+	 */
+	if (of_find_property(dev->of_node, "vdd-supply", NULL)) {
+		static const char * const reg_names[] = { "vdd", NULL };
+
+		ret = devm_pm_opp_set_regulators(dev, reg_names);
+		if (ret)
+			DRM_DEV_ERROR(dev,
+				      "Unable to set OPP regulator: %d\n", ret);
+	}
 
 	/* devm_pm_opp_of_add_table may error out but will still create an OPP table */
 	ret = devm_pm_opp_of_add_table(dev);

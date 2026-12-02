@@ -614,8 +614,26 @@ exit:
 
 int ath10k_wow_init(struct ath10k *ar)
 {
-	if (!test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
-		      ar->running_fw->fw_file.fw_features))
+	bool fw_supports_wow = test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
+					ar->running_fw->fw_file.fw_features);
+
+	/*
+	 * On SNOC the firmware is not in the firmware file. It is loaded by the
+	 * WLAN remoteproc and handed over by QMI, and firmware-5.bin is
+	 * metadata only -- for WCN3990 hw1.0 it is 60 bytes carrying FW_VERSION,
+	 * TIMESTAMP, OTP_IMAGE and WMI_OP_VERSION, with no FEATURES IE at all.
+	 * Its feature bits therefore say nothing about the firmware that is
+	 * actually running, and every SNOC target ends up with WoWLAN disabled
+	 * however capable it is.
+	 *
+	 * The WMI service map is the firmware describing itself, so on this bus
+	 * it is the authoritative answer rather than a cross-check. WCN3990 on a
+	 * Pixel 2 XL reports WMI_SERVICE_WOW and WMI_SERVICE_D0WOW enabled.
+	 */
+	if (ar->hif.bus == ATH10K_BUS_SNOC)
+		fw_supports_wow = test_bit(WMI_SERVICE_WOW, ar->wmi.svc_map);
+
+	if (!fw_supports_wow)
 		return 0;
 
 	if (WARN_ON(!test_bit(WMI_SERVICE_WOW, ar->wmi.svc_map)))

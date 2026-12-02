@@ -53,12 +53,13 @@ static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
 
 static struct drm_encoder *get_encoder_from_crtc(struct drm_crtc *crtc)
 {
-	struct drm_device *dev = crtc->dev;
 	struct drm_encoder *encoder;
 
-	drm_for_each_encoder(encoder, dev)
-		if (encoder->crtc == crtc)
-			return encoder;
+	if (!crtc->state)
+		return NULL;
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
+		return encoder;
 
 	return NULL;
 }
@@ -189,7 +190,7 @@ static u32 dpu_crtc_get_vblank_counter(struct drm_crtc *crtc)
 {
 	struct drm_encoder *encoder = get_encoder_from_crtc(crtc);
 	if (!encoder) {
-		DRM_ERROR("no encoder found for crtc %d\n", crtc->index);
+		DRM_DEBUG_KMS("no encoder found for crtc %d\n", crtc->index);
 		return 0;
 	}
 
@@ -279,7 +280,7 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 
 	encoder = get_encoder_from_crtc(crtc);
 	if (!encoder) {
-		DRM_ERROR("no encoder found for crtc %d\n", pipe);
+		DRM_DEBUG_KMS("no encoder found for crtc %d\n", pipe);
 		return false;
 	}
 
@@ -723,6 +724,17 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
 	if (event & DPU_ENCODER_FRAME_EVENT_IDLE)
 		return;
 
+	/*
+	 * Frame latched into the panel transfer (cmd mode): send the pending
+	 * pageflip now so userspace can pipeline the next frame into the
+	 * ongoing transfer. complete_commit()'s later call is a no-op once
+	 * the event has been sent.
+	 */
+	if (event & DPU_ENCODER_FRAME_EVENT_STARTED) {
+		_dpu_crtc_complete_flip(crtc);
+		return;
+	}
+
 	dpu_crtc = to_dpu_crtc(crtc);
 	priv = crtc->dev->dev_private;
 	crtc_id = drm_crtc_index(crtc);
@@ -1160,6 +1172,9 @@ static struct drm_crtc_state *dpu_crtc_create_state(struct drm_crtc *crtc)
 static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 {
 	struct dpu_crtc_state *cstate, *old_cstate = to_dpu_crtc_state(crtc->state);
+
+	if (!old_cstate)
+		return NULL;
 
 	cstate = kmemdup(old_cstate, sizeof(*old_cstate), GFP_KERNEL);
 	if (!cstate) {
@@ -1852,7 +1867,13 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.set_crc_source = dpu_crtc_set_crc_source,
 	.enable_vblank  = msm_crtc_enable_vblank,
 	.disable_vblank = msm_crtc_disable_vblank,
-	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
+	/*
+	 * The helper stamps events from the hardware TE counter, and on this
+	 * panel the value it produces is consistently behind the monotonic
+	 * clock (kwin rejects it: "invalid presentation timestamp"), which
+	 * wrecks the compositor's frame pacing. Without the callback DRM
+	 * stamps vblank events with the ktime of the interrupt itself.
+	 */
 	.get_vblank_counter = dpu_crtc_get_vblank_counter,
 };
 

@@ -37,6 +37,13 @@ static const struct dpu_mdp_cfg msm8998_mdp = {
 	},
 };
 
+/*
+ * No .intr_start: MSM8998 has no CTL_START interrupt. Downstream
+ * (mdss_mdp_hwio.h) defines only the two PP CWB overflow bits in INTR2;
+ * the 9..13 CTL start bits exist from SDM845 on. Measured on a Pixel 2 XL:
+ * frames complete (PP_LINE_COUNT reaches vdisplay, DSI raises CMD_MDP_DONE)
+ * while INTR2 bits 9..13 never assert, so every ctl-start wait times out.
+ */
 static const struct dpu_ctl_cfg msm8998_ctl[] = {
 	{
 		.name = "ctl_0", .id = CTL_0,

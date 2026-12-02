@@ -50,10 +50,32 @@ static int nxp_nci_i2c_set_mode(void *phy_id,
 
 	gpiod_set_value_cansleep(phy->gpiod_fw, (mode == NXP_NCI_MODE_FW) ? 1 : 0);
 	gpiod_set_value_cansleep(phy->gpiod_en, (mode != NXP_NCI_MODE_COLD) ? 1 : 0);
-	usleep_range(10000, 15000);
 
+	/*
+	 * Powering down needs VEN held low long enough for the controller to
+	 * actually reset. 10 ms is not enough: the part comes back up in a
+	 * state where it NAKs its own address, so the next power-on fails with
+	 * -EREMOTEIO and the NCI reset then times out, leaving NFC dead until
+	 * the machine is rebooted. Reproduced on a PN553 by toggling the
+	 * adapter off and on again.
+	 *
+	 * The vendor driver waits 100 ms here and 20 ms on the way up.
+	 */
 	if (mode == NXP_NCI_MODE_COLD)
-		phy->hard_fault = 0;
+		msleep(100);
+	else
+		usleep_range(10000, 15000);
+
+	/*
+	 * Any bus fault latched before this belongs to the previous power
+	 * state, so clear it on every transition rather than only on the way
+	 * down. A read that fails while the controller is still coming up sets
+	 * hard_fault, and nxp_nci_i2c_write() then refuses every write from
+	 * then on -- so the NCI reset is never actually transmitted and the
+	 * core times out waiting for a response to a command that was never
+	 * sent. That leaves NFC dead until reboot.
+	 */
+	phy->hard_fault = 0;
 
 	return 0;
 }

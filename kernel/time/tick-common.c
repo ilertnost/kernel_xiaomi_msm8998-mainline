@@ -547,6 +547,33 @@ void tick_freeze(void)
 	raw_spin_unlock(&tick_freeze_lock);
 }
 
+/*
+ * The buddy hardlockup detector decides a CPU is wedged purely from its
+ * hrtimer_interrupts not advancing, and every CPU in an s2idle freeze has
+ * legitimately stopped advancing it. Mark them all touched on the way out, so
+ * the first CPU to wake cannot report a hard lockup against a CPU that is
+ * merely still asleep.
+ *
+ * Suspend-to-RAM never hits this: disable_nonboot_cpus() takes the other CPUs
+ * out through watchdog_hardlockup_disable(), which touches as it goes. s2idle
+ * keeps them online, so only this path can.
+ *
+ * This has to run on every unfreeze, not once per suspend: the touch is
+ * consumed by the first watchdog_hardlockup_check() that sees it, and a long
+ * s2idle sleep unfreezes once per wakeup.
+ */
+#if defined(CONFIG_HARDLOCKUP_DETECTOR_COUNTS_HRTIMER)
+static void tick_unfreeze_touch_hardlockup(void)
+{
+	unsigned int cpu;
+
+	for_each_online_cpu(cpu)
+		watchdog_hardlockup_touch_cpu(cpu);
+}
+#else
+static inline void tick_unfreeze_touch_hardlockup(void) { }
+#endif
+
 /**
  * tick_unfreeze - Resume the local tick and (possibly) timekeeping.
  *
@@ -570,6 +597,8 @@ void tick_unfreeze(void)
 		timekeeping_resume();
 		sched_clock_resume();
 		lock_map_release(&tick_freeze_map);
+
+		tick_unfreeze_touch_hardlockup();
 
 		system_state = SYSTEM_RUNNING;
 		trace_suspend_resume(TPS("timekeeping_freeze"),

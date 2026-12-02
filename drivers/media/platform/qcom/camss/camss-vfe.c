@@ -101,6 +101,12 @@ static const struct camss_format_info formats_rdi_8x96[] = {
 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
 	{ MEDIA_BUS_FMT_SBGGR10_2X8_PADHI_LE, 16, V4L2_PIX_FMT_SBGGR10, 1,
 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+	{ MEDIA_BUS_FMT_SGBRG10_2X8_PADHI_LE, 16, V4L2_PIX_FMT_SGBRG10, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+	{ MEDIA_BUS_FMT_SGRBG10_2X8_PADHI_LE, 16, V4L2_PIX_FMT_SGRBG10, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+	{ MEDIA_BUS_FMT_SRGGB10_2X8_PADHI_LE, 16, V4L2_PIX_FMT_SRGGB10, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
 	{ MEDIA_BUS_FMT_SBGGR12_1X12, 12, V4L2_PIX_FMT_SBGGR12P, 1,
 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 12) },
 	{ MEDIA_BUS_FMT_SGBRG12_1X12, 12, V4L2_PIX_FMT_SGBRG12P, 1,
@@ -874,11 +880,13 @@ void vfe_isr_reset_ack(struct vfe_device *vfe)
  */
 void vfe_pm_domain_off(struct vfe_device *vfe)
 {
-	if (!vfe->genpd)
+	if (!vfe->genpd || !vfe->genpd_count)
 		return;
 
 	device_link_del(vfe->genpd_link);
-	vfe->genpd_link = NULL;
+
+	if (!--vfe->genpd_count)
+		vfe->genpd_link = NULL;
 }
 
 /*
@@ -898,6 +906,8 @@ int vfe_pm_domain_on(struct vfe_device *vfe)
 					  DL_FLAG_RPM_ACTIVE);
 	if (!vfe->genpd_link)
 		return -EINVAL;
+
+	vfe->genpd_count++;
 
 	return 0;
 }

@@ -111,6 +111,15 @@ patternProperties:
       phys:
         maxItems: 1
 
+      endpoint-powered-off-in-suspend:
+        type: boolean
+        description:
+          The device downstream of this Root Port is powered off while the
+          system is suspended, by an agent outside the operating system's
+          control (the device's own firmware or an external power
+          controller). The link will be down on resume and the device
+          cannot be brought back by link retraining alone.
+
     unevaluatedProperties: false
 
 required:

@@ -513,6 +513,9 @@ static int gdsc_init(struct gdsc *sc)
 
 	if (sc->flags & ALWAYS_ON)
 		sc->pd.flags |= GENPD_FLAG_ALWAYS_ON;
+
+	/* HACK (sagit): keep the bootloader GDSC power state. */
+	sc->pd.flags |= GENPD_FLAG_NO_SYNC_STATE;
 	if (!sc->pd.power_off)
 		sc->pd.power_off = gdsc_disable;
 	if (!sc->pd.power_on)

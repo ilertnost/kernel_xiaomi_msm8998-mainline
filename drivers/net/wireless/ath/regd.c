@@ -18,10 +18,20 @@
 
 #include <linux/kernel.h>
 #include <linux/export.h>
+#include <linux/moduleparam.h>
 #include <net/cfg80211.h>
 #include <net/mac80211.h>
 #include "regd.h"
 #include "regd_common.h"
+
+/* Override the regulatory domain reported by the card's EEPROM/board data.
+ * 0 (default) keeps the hardware value. See __ath_regd_init() for why this
+ * exists; 0x67 (WOR02_WORLD) is the permissive world SKU.
+ */
+static unsigned int ath_regd_override;
+module_param_named(regd_override, ath_regd_override, uint, 0444);
+MODULE_PARM_DESC(regd_override,
+		 "Override the board-data regulatory domain (0 = use hardware value)");
 
 static int __ath_regd_init(struct ath_regulatory *reg);
 
@@ -765,6 +775,34 @@ ath_regd_init(struct ath_regulatory *reg,
 	struct ath_common *common = container_of(reg, struct ath_common,
 						 regulatory);
 	int r;
+
+	/* Some vendor board data hardcodes a single country -- taimen's WLAN
+	 * BDF reports 0x8348 (country 840 = US) even on EU units. That pins the
+	 * device to the US, and because the domain is applied *before* wiphy
+	 * registration it freezes chan->orig_flags: channels disabled there
+	 * (2.4 ch 12-13 and the whole 5470-5725 ETSI midband, ch 100-140) can
+	 * never be re-enabled afterwards, however correct a later country hint
+	 * is. The BDF cannot be corrected -- the WLAN firmware checksum-
+	 * validates it.
+	 *
+	 * regd_override replaces only the *initial* domain, with a permissive
+	 * world SKU (0x67 = WOR02_WORLD: 2.4 ch 1-13 + ATH_5GHZ_ALL), so the
+	 * full channel superset survives registration. It deliberately pins no
+	 * country: the real one is adopted at runtime from the country IE in
+	 * beacons or from the SIM MCC.
+	 *
+	 * This must happen HERE and not in __ath_regd_init(), which is also
+	 * re-entered by __ath_reg_dyn_country() on every dynamic country
+	 * update -- overriding there clobbers the country that was just
+	 * learned, which is exactly what it did on the first attempt
+	 * ("regdomain ... updated by country element" immediately followed by
+	 * "overriding EEPROM regdomain ... with 0x67").
+	 */
+	if (ath_regd_override) {
+		printk(KERN_DEBUG "ath: overriding initial regdomain 0x%0x with 0x%0x\n",
+		       reg->current_rd, ath_regd_override);
+		reg->current_rd = ath_regd_override;
+	}
 
 	r = __ath_regd_init(reg);
 	if (r)

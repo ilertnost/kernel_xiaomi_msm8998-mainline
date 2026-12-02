@@ -169,9 +169,24 @@
 	disp_vddts_vreg: disp-vddts-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "disp-vddts-regulator";
+		/*
+		 * Panel + touch VDDTS rail: GPIO50 high enables it. The old
+		 * ACTIVE_LOW polarity drove the line the wrong way, so the rail
+		 * only stayed on because the bootloader had left it on. The
+		 * panel driver never requests it and the touch driver probes
+		 * much later, so keep it on explicitly.
+		 */
 		gpio = <&tlmm 50 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+		regulator-always-on;
 		regulator-boot-on;
+	};
+
+	battery: battery {
+		compatible = "simple-battery";
+		voltage-min-design-microvolt = <4200000>;
+		voltage-max-design-microvolt = <4400000>;
+		charge-full-design-microamp = <3000000>;
 	};
 };
 
@@ -186,7 +201,12 @@
 		#size-cells = <0>;
 
 		interrupt-parent = <&tlmm>;
+		/*
+		 * Edge-triggered attention, as in the vendor tree: the sensor
+		 * re-asserts the line after every report the driver reads.
+		 */
 		interrupts = <125 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 89 GPIO_ACTIVE_LOW>;
 
 		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&ts_active_state>;
@@ -196,7 +216,7 @@
 		vio-supply = <&vreg_l6a_1p8>;
 
 		syna,reset-delay-ms = <20>;
-		syna,startup-delay-ms = <20>;
+		syna,startup-delay-ms = <200>;
 
 		rmi4-f01@1 {
 			reg = <0x01>;
@@ -209,6 +229,16 @@
 			touchscreen-y-mm = <114>;
 			syna,sensor-type = <1>;
 			syna,rezero-wait-ms = <20>;
+			/*
+			 * rmi_2d_sensor_of_probe() bails out on the first missing
+			 * property, which makes the whole fn12 probe fail and no
+			 * input device appear at all.
+			 */
+			syna,offset-x = <0>;
+			syna,offset-y = <0>;
+			syna,delta-x-threshold = <5>;
+			syna,delta-y-threshold = <5>;
+			syna,disable-report-mask = <0>;
 		};
 
 		rmi4-f1a@1a {
@@ -267,7 +297,7 @@
 		regulator-max-microvolt = <1100000>;
 		regulator-enable-ramp-delay = <500>;
 
-		/* hack until we rig up the gpu consumer */
+		/* kept on until the GPU OPP table is the only consumer */
 		regulator-always-on;
 	};
 };
@@ -408,9 +438,11 @@
 			regulator-max-microvolt = <2960000>;
 		};
 
+		/* Panel I/O rail (vddio). No driver requests it yet, keep it on. */
 		vreg_l14a_1p8: l14 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
 		};
 
 		vreg_l15a_1p8: l15 {
@@ -606,6 +638,11 @@
 		function = "gpio";
 		drive-strength = <16>;
 		bias-pull-up;
+		/*
+		 * Without input-enable the pins keep the direction the
+		 * bootloader left behind (output low = touch held in reset).
+		 */
+		input-enable;
 	};
 
 	ts_int_suspend_state: ts-int-suspend-state {
@@ -691,5 +728,231 @@
 	vdd-1.8-xo-supply = <&vreg_l7a_1p8>;
 	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
 	vdd-3.3-ch0-supply = <&vreg_l25a_3p3>;
+	status = "okay";
+};
+
+/*
+ * Display and GPU, ported from the msm8998-mainline community tree
+ * (gitlab.com/msm8998-mainline/linux: arch/arm64/boot/dts/qcom/
+ * msm8998-xiaomi-sagit.dts) and adapted to the node labels of this kernel.
+ */
+
+&mmcc {
+	status = "okay";
+};
+
+&mmss_smmu {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+
+	vdd-supply = <&vreg_l1a_0p875>;
+	vdda-supply = <&vreg_l2a_1p2>;
+
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&mdss_dsi_active_state &mdss_te_state>;
+	pinctrl-1 = <&mdss_dsi_suspend_state &mdss_te_state>;
+
+	panel: panel@0 {
+		compatible = "jdi,fhd-r63452";
+		reg = <0>;
+
+		backlight = <&pmi8998_wled>;
+		reset-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
+		disp-te-gpios = <&tlmm 10 GPIO_ACTIVE_LOW>;
+
+		ibb-supply = <&ibb>;
+		lab-supply = <&lab>;
+		vddio-supply = <&vreg_l14a_1p8>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+	vdds-supply = <&vreg_l1a_0p875>;
+};
+
+&pmi8998_wled {
+	status = "okay";
+
+	default-brightness = <800>;
+	qcom,switching-freq = <800>;
+	qcom,ovp-millivolt = <29600>;
+	qcom,current-boost-limit = <970>;
+	/*
+	 * The JDI panel used on sagit only has two LED strings connected.
+	 * Enabling all four makes the boost converter drive open strings and
+	 * trip the over-voltage protection continuously (~18k IRQs/s).
+	 * Matches qcom,led-strings-list = [00 01] in the downstream DTS.
+	 */
+	qcom,current-limit-microamp = <20000>;
+	/* Only one of num-strings / enabled-strings may be given. */
+	qcom,enabled-strings = <0 1>;
+};
+
+&ibb {
+	regulator-min-microvolt = <4600000>;
+	regulator-max-microvolt = <6000000>;
+	regulator-min-microamp = <800000>;
+	regulator-max-microamp = <800000>;
+	regulator-enable-ramp-delay = <200>;
+	regulator-over-current-protection;
+	regulator-pull-down;
+	regulator-ramp-delay = <1>;
+	regulator-settling-time-up-us = <600>;
+	regulator-settling-time-down-us = <1000>;
+	regulator-soft-start;
+	qcom,discharge-resistor-kohms = <300>;
+	regulator-always-on;
+};
+
+&lab {
+	regulator-min-microvolt = <4600000>;
+	regulator-max-microvolt = <6000000>;
+	qcom,soft-start-us = <800>;
+	regulator-min-microamp = <200000>;
+	regulator-max-microamp = <200000>;
+	regulator-enable-ramp-delay = <500>;
+	regulator-over-current-protection;
+	regulator-pull-down;
+	regulator-ramp-delay = <1>;
+	regulator-settling-time-up-us = <50000>;
+	regulator-settling-time-down-us = <3000>;
+	regulator-soft-start;
+	regulator-always-on;
+};
+
+&pmi8998_charger {
+	status = "okay";
+	monitored-battery = <&battery>;
+};
+
+/*
+ * Adreno 540 GPU.
+ *
+ * The zap shader is provided by firmware-xiaomi-sagit as
+ * qcom/msm8998/xiaomi/a540_zap.mbn and has to be present in the
+ * initramfs, because msm.ko is loaded from there.
+ *
+ * We are lacking support for the GPU regulator. Hence, disable higher
+ * frequencies for now to prevent the platform from hanging on high
+ * graphics loads.
+ */
+&gpucc {
+	status = "okay";
+};
+
+&gpu_mem {
+	compatible = "shared-dma-pool";
+};
+
+&adreno_gpu {
+	status = "okay";
+
+	/* VDD_GFX comes from pm8005 s1 and is scaled through the OPP table. */
+	vdd-supply = <&pm8005_s1>;
+
+	zap-shader {
+		memory-region = <&zap_shader_region>;
+		firmware-name = "qcom/msm8998/xiaomi/a540_zap.mbn";
+	};
+
+	opp-table {
+		/*
+		 * All corners stay enabled: every OPP carries downstream's GFX
+		 * CPR4 open-loop ceiling, which is safe without closed-loop CPR.
+		 * 670 and 710 MHz are the thermal limit, not a missing regulator.
+		 */
+	};
+};
+
+&adreno_smmu {
+	status = "okay";
+};
+
+&blsp2_i2c4 {
+	status = "okay";
+
+	tfa9888: audio-codec@34 {
+		compatible = "nxp,tfa9888";
+		reg = <0x34>;
+		reset-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <42 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tfa9888_rst_default &tfa9888_irq_default>;
+		sound-name-prefix = "Speaker";
+		#sound-dai-cells = <0>;
+	};
+};
+
+&pmi8998_rradc {
+	status = "okay";
+};
+
+&remoteproc_adsp {
+	firmware-name = "qcom/msm8998/xiaomi/adsp.mbn";
+	status = "okay";
+
+};
+
+&remoteproc_mss {
+	firmware-name = "qcom/msm8998/xiaomi/mba.mbn", "qcom/msm8998/xiaomi/modem.mbn";
+	status = "okay";
+};
+
+&remoteproc_slpi {
+	firmware-name = "qcom/msm8998/xiaomi/slpi_v2.mbn";
+	status = "okay";
+};
+
+&lpass_q6_smmu {
+	status = "okay";
+};
+
+&tlmm {
+	tfa9888_rst_default: tfa9888-rst-default-state {
+		pins = "gpio41";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	tfa9888_irq_default: tfa9888-irq-default-state {
+		pins = "gpio42";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+};
+
+&cpufreq_hw {
+	status = "okay";
+};
+
+&apc_cprh {
 	status = "okay";
 };

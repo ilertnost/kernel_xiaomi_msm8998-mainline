@@ -324,9 +324,37 @@ static int ath10k_install_key(struct ath10k_vif *arvif,
 	if (ret)
 		return ret;
 
+	/*
+	 * WCN3990 does not acknowledge DISABLE_KEY on a teardown: measured
+	 * on a Pixel 2 XL across every disconnect, roam and pre-suspend
+	 * teardown - the ack never arrives even after 8 s, and the firmware
+	 * carries on normally.  Waiting only stalls the wiphy for 3 s per
+	 * key at suspend entry and on every roam.  Fire and forget; a stray
+	 * late ack cannot confuse a later SET_KEY wait because none was
+	 * ever observed on this firmware, and reinit_completion() above
+	 * clears anything pending before each new command.
+	 */
+	if (cmd == DISABLE_KEY)
+		return 0;
+
 	time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
-	if (time_left == 0)
+	if (time_left == 0) {
+		/* An unacknowledged SET_KEY leaves a link that is meant to
+		 * stay up with unusable crypto state; restarting the firmware
+		 * costs one reconnect instead of a dead interface.  An
+		 * unacknowledged DISABLE_KEY is the teardown path: the peer
+		 * is about to be deleted and the vdev stopped regardless, and
+		 * a restart here converts a bounded 3 s stall into a
+		 * multi-second outage while mac80211 reconfigures under
+		 * rtnl_lock.
+		 */
+		if (cmd == SET_KEY) {
+			ath10k_warn(ar, "vdev %i install key timed out, restarting hardware\n",
+				    arvif->vdev_id);
+			ath10k_core_start_recovery(ar);
+		}
 		return -ETIMEDOUT;
+	}
 
 	return 0;
 }
@@ -4933,6 +4961,19 @@ static struct ieee80211_sta_vht_cap ath10k_create_vht_cap(struct ath10k *ar)
 	vht_cap.vht_mcs.rx_mcs_map = cpu_to_le16(mcs_map);
 	vht_cap.vht_mcs.tx_mcs_map = cpu_to_le16(mcs_map);
 
+	/* Firmware can report a Supported Channel Width Set and Extended NSS
+	 * BW Support pair that IEEE 802.11-2016 Table 9-250 marks reserved.
+	 * WCN3990 reports width 2 ("160 and 80+80 MHz") together with extended
+	 * NSS BW 1, while declaring no 160 MHz rates at all, so the pair is
+	 * both reserved and untrue of the hardware. ar->vht_cap_info is taken
+	 * verbatim, which puts it into every association request we send, and
+	 * an AP is entitled to refuse that. Clamp it to what the hardware
+	 * actually declares.
+	 */
+	if (!hw->vht160_mcs_rx_highest && !hw->vht160_mcs_tx_highest)
+		vht_cap.cap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
+				 IEEE80211_VHT_CAP_EXT_NSS_BW_MASK);
+
 	/* If we are supporting 160Mhz or 80+80, then the NIC may be able to do
 	 * a restricted NSS for 160 or 80+80 vs what it can do for 80Mhz.  Give
 	 * user-space a clue if that is the case.
@@ -5030,6 +5071,12 @@ static void ath10k_mac_setup_ht_vht_cap(struct ath10k *ar)
 	if (ar->phy_capability & WHAL_WLAN_11A_CAPABILITY) {
 		band = &ar->mac.sbands[NL80211_BAND_5GHZ];
 		band->ht_cap = ht_cap;
+		/* DSSS and CCK are 2.4 GHz modulations, so "DSSS/CCK Mode in
+		 * 40 MHz" is meaningless in a 5 GHz association.
+		 * ath10k_get_ht_cap() has no band context and sets it
+		 * unconditionally; clear it here, where the band is known.
+		 */
+		band->ht_cap.cap &= ~IEEE80211_HT_CAP_DSSSCCK40;
 		band->vht_cap = vht_cap;
 	}
 }
@@ -5421,6 +5468,17 @@ static void ath10k_stop(struct ieee80211_hw *hw, bool suspend)
 			}
 		}
 		ar->state = ATH10K_STATE_OFF;
+
+		/* A recovery abandoned by this stop can never complete:
+		 * mac80211 does not service ieee80211_restart_hw() across a
+		 * suspend, so a stale pending_recovery would make every
+		 * later recovery request count as a consecutive failure
+		 * until ATH10K_RECOVERY_MAX_FAIL_COUNT wedges the driver.
+		 * The device is down and the next start boots fresh
+		 * firmware; start its recovery bookkeeping fresh too.
+		 */
+		atomic_set(&ar->pending_recovery, 0);
+		atomic_set(&ar->fail_cont_count, 0);
 	}
 	mutex_unlock(&ar->conf_mutex);
 
@@ -6463,7 +6521,17 @@ static int ath10k_hw_scan(struct ieee80211_hw *hw,
 	}
 
 	if (req->n_channels) {
-		arg->n_channels = req->n_channels;
+		/*
+		 * arg->channels is a fixed 64-entry array and cfg80211 imposes
+		 * no such bound on a scan request, so clamp rather than run off
+		 * the end of it.
+		 */
+		arg->n_channels = min_t(u32, req->n_channels,
+					ARRAY_SIZE(arg->channels));
+		if (arg->n_channels != req->n_channels)
+			ath10k_warn(ar, "scan requested %d channels, truncating to %d\n",
+				    req->n_channels, arg->n_channels);
+
 		for (i = 0; i < arg->n_channels; i++)
 			arg->channels[i] = req->channels[i]->center_freq;
 	}
